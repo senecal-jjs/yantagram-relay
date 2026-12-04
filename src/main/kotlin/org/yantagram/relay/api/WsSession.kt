@@ -22,10 +22,12 @@ import org.yantagram.relay.protocol.Codec
 import org.yantagram.relay.protocol.DeleteRequest
 import org.yantagram.relay.protocol.FetchRequest
 import org.yantagram.relay.protocol.HaveRequest
+import org.yantagram.relay.protocol.HaveStagedRequest
 import org.yantagram.relay.protocol.HeadListener
 import org.yantagram.relay.protocol.PublishRequest
 import org.yantagram.relay.protocol.RelayService
 import org.yantagram.relay.protocol.RetireRequest
+import org.yantagram.relay.protocol.StageRequest
 import org.yantagram.relay.protocol.SyncRequest
 import org.yantagram.relay.protocol.UnsubscribeRequest
 import org.yantagram.relay.protocol.WireItem
@@ -99,6 +101,8 @@ class WsSession(
         try {
             when (type) {
                 "publish" -> send("stored", reqId, service.publish(decode<PublishRequest>(message), ip))
+                "stage" -> send("staged", reqId, service.stage(decode<StageRequest>(message), ip))
+                "have_staged" -> send("have_staged", reqId, service.haveStaged(decode<HaveStagedRequest>(message)))
                 "sync" -> sync(decode<SyncRequest>(message), reqId)
                 "unsubscribe" -> {
                     decode<UnsubscribeRequest>(message).tags.forEach { tag ->

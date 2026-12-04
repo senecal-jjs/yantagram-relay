@@ -13,6 +13,7 @@ import org.yantagram.relay.protocol.PublishRequest
 import org.yantagram.relay.protocol.RelayService
 import org.yantagram.relay.protocol.RetireRequest
 import org.yantagram.relay.protocol.SignedItem
+import org.yantagram.relay.protocol.StageRequest
 import org.yantagram.relay.protocol.StreamBus
 import org.yantagram.relay.protocol.WriteAuth
 import org.yantagram.relay.push.registry.Registry
@@ -71,9 +72,8 @@ class StreamKey {
 
     fun publish(lane: Lane, items: List<PublishItem>, legacyTag: String? = null): PublishRequest {
         val signed = items.map {
-            val body = Base64.getDecoder().decode(it.body)
             SignedItem(
-                WriteAuth.sha256(body),
+                it.id?.let(Codec::hexToBytes) ?: WriteAuth.sha256(Base64.getDecoder().decode(it.body)),
                 it.checkpoint,
                 it.ref?.let(Codec::hexToBytes),
                 it.deleteHash?.let(Codec::hexToBytes),
@@ -87,6 +87,12 @@ class StreamKey {
 
 fun item(text: String, ref: String? = null, checkpoint: Boolean = false, deleteHash: String? = null, marker: String? = null) =
     PublishItem(Base64.getEncoder().encodeToString(text.toByteArray()), ref, checkpoint, deleteHash, marker)
+
+/** An item published by reference to a staged body (see RelayService.stage). */
+fun staged(text: String, checkpoint: Boolean = false) =
+    PublishItem(body = null, checkpoint = checkpoint, id = Codec.hex(WriteAuth.sha256(text.toByteArray())))
+
+fun stage(text: String) = StageRequest(Base64.getEncoder().encodeToString(text.toByteArray()))
 
 fun bodyText(base64: String) = String(Base64.getDecoder().decode(base64))
 

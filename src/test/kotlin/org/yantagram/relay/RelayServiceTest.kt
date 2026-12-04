@@ -6,8 +6,10 @@ import org.yantagram.relay.protocol.Codec
 import org.yantagram.relay.protocol.DeleteRequest
 import org.yantagram.relay.protocol.FetchRequest
 import org.yantagram.relay.protocol.HaveRequest
+import org.yantagram.relay.protocol.HaveStagedRequest
 import org.yantagram.relay.protocol.Lane
 import org.yantagram.relay.protocol.Limits
+import org.yantagram.relay.protocol.RelayService
 import org.yantagram.relay.protocol.SyncCursor
 import org.yantagram.relay.protocol.SyncRequest
 import org.yantagram.relay.protocol.WriteAuth
@@ -296,5 +298,113 @@ class RelayServiceTest {
         val legacy = "cd".repeat(16)
         relay.service.publish(StreamKey().publish(Lane.BLOB, listOf(item("part1"), item("part2")), legacy), ip)
         assertEquals(listOf("part1", "part2"), relay.store.outbox(10).map { String(it.body) })
+    }
+
+    // ---- Staged (multi-part) publishes ----
+
+    @Test
+    fun `staged bodies commit together, past the size of one request`() = runTest {
+        val relay = TestRelay()
+        val key = StreamKey()
+        // Six 900 KB parts: 5.4 MB, over the 4 MB a single request may carry.
+        val parts = (0 until 6).map { "$it".repeat(900 * 1024) }
+        val ids = parts.map { relay.service.stage(stage(it), ip).id }
+        assertEquals(ids.toSet(), relay.service.haveStaged(HaveStagedRequest(ids)).present.toSet())
+
+        val stored = relay.service.publish(key.publish(Lane.CONTROL, parts.map { staged(it, checkpoint = true) }), ip)
+
+        assertEquals((1L..6L).toList(), stored.seqs)
+        val synced = relay.service.sync(SyncRequest(listOf(SyncCursor(key.tag))), maxBytes = Long.MAX_VALUE)
+        assertEquals(parts, synced.streams.single().items.map { bodyText(it.body) })
+        assertTrue(synced.streams.single().items.all { it.checkpoint })
+        // Committed bodies leave staging.
+        assertEquals(emptyList(), relay.service.haveStaged(HaveStagedRequest(ids)).present)
+    }
+
+    @Test
+    fun `a publish naming a body that isn't staged stores nothing`() = runTest {
+        val relay = TestRelay()
+        val key = StreamKey()
+        relay.service.stage(stage("one"), ip)
+        assertEquals("not-staged", assertFailsWith<Rejected> {
+            relay.service.publish(key.publish(Lane.CONTROL, listOf(staged("one"), staged("two"))), ip)
+        }.reason)
+        assertEquals(0, relay.service.sync(SyncRequest(listOf(SyncCursor(key.tag)))).streams.single().head)
+        // The staged part stays for a retry.
+        relay.service.stage(stage("two"), ip)
+        assertEquals(listOf(1L, 2L), relay.service.publish(key.publish(Lane.CONTROL, listOf(staged("one"), staged("two"))), ip).seqs)
+    }
+
+    @Test
+    fun `staged and inline items mix, and each item gives exactly one of body and id`() = runTest {
+        val relay = TestRelay()
+        val key = StreamKey()
+        relay.service.stage(stage("staged"), ip)
+        val stored = relay.service.publish(key.publish(Lane.CONTROL, listOf(item("inline"), staged("staged"))), ip)
+        assertEquals(listOf(1L, 2L), stored.seqs)
+
+        val both = staged("staged").copy(body = item("staged").body)
+        assertEquals("bad-body", assertFailsWith<Rejected> {
+            relay.service.publish(key.publish(Lane.CONTROL, listOf(both)), ip)
+        }.reason)
+        val neither = staged("staged").copy(id = null)
+        assertEquals("bad-body", assertFailsWith<Rejected> {
+            relay.service.publish(key.publish(Lane.CONTROL, listOf(staged("staged"))).copy(items = listOf(neither)), ip)
+        }.reason)
+    }
+
+    @Test
+    fun `a staged body still has to fit its lane and pass the signature check`() = runTest {
+        val relay = TestRelay()
+        val big = "x".repeat(Lane.GROUP.maxItemBytes + 1)
+        relay.service.stage(stage(big), ip)
+        assertEquals("too-large", assertFailsWith<Rejected> {
+            relay.service.publish(StreamKey().publish(Lane.GROUP, listOf(staged(big))), ip)
+        }.reason)
+
+        relay.service.stage(stage("signed"), ip)
+        val forged = StreamKey().publish(Lane.CONTROL, listOf(staged("signed"))).copy(sig = StreamKey().publish(Lane.CONTROL, listOf(item("other"))).sig)
+        assertEquals("bad-sig", assertFailsWith<Rejected> { relay.service.publish(forged, ip) }.reason)
+    }
+
+    @Test
+    fun `staging refuses bodies larger than any lane takes`() = rejects("too-large") {
+        TestRelay().service.stage(stage("x".repeat(RelayService.MAX_STAGED_BYTES + 1)), ip)
+    }
+
+    @Test
+    fun `staging counts against the per-IP limits`() = runTest {
+        val relay = TestRelay(limits = Limits(itemsPerWindow = 2, bytesPerDay = Long.MAX_VALUE))
+        relay.service.stage(stage("a"), ip)
+        relay.service.stage(stage("b"), ip)
+        assertEquals("rate-limited", assertFailsWith<Rejected> { relay.service.stage(stage("c"), ip) }.reason)
+    }
+
+    @Test
+    fun `unclaimed staged bodies expire after a day, and restaging restarts the clock`() = runTest {
+        val relay = TestRelay()
+        val a = relay.service.stage(stage("a"), ip).id
+        val b = relay.service.stage(stage("b"), ip).id
+        relay.clock.advance(20 * 3_600_000L)
+        relay.service.stage(stage("b"), ip)
+        relay.clock.advance(5 * 3_600_000L)
+        relay.store.sweep(streamIdleMillis = 400.days.inWholeMilliseconds)
+        assertEquals(listOf(b), relay.service.haveStaged(HaveStagedRequest(listOf(a, b))).present)
+    }
+
+    @Test
+    fun `a version 1 database gains the staging table`() = runTest {
+        val path = org.yantagram.relay.push.tempDbPath()
+        Database(path).use { db ->
+            db.writeBlocking { c ->
+                c.createStatement().use {
+                    it.execute("DROP TABLE staged")
+                    it.execute("PRAGMA user_version = 1")
+                }
+            }
+        }
+        val relay = TestRelay(path = path)
+        val id = relay.service.stage(stage("after upgrade"), ip).id
+        assertEquals(listOf(id), relay.service.haveStaged(HaveStagedRequest(listOf(id))).present)
     }
 }

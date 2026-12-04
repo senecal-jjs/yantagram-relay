@@ -27,12 +27,15 @@ val WireJson = Json {
 
 @Serializable
 data class PublishItem(
-    val body: String,
+    /** The body, or null if it was staged ([id] given instead). */
+    val body: String? = null,
     val ref: String? = null,
     val checkpoint: Boolean = false,
     @SerialName("delete_hash") val deleteHash: String? = null,
     /** Sender marker for the push service (see SenderMarker). */
     val marker: String? = null,
+    /** A staged body's id (see [StageRequest]), in place of [body]. */
+    val id: String? = null,
 )
 
 @Serializable
@@ -44,6 +47,14 @@ data class PublishRequest(
     /** Migration only: the old-version tag to copy these items to on strfry. */
     @SerialName("legacy_tag") val legacyTag: String? = null,
 )
+
+/** Upload one body ahead of the publish that commits it (multi-part uploads). */
+@Serializable
+data class StageRequest(val body: String)
+
+/** Which of these staged ids the relay still holds. */
+@Serializable
+data class HaveStagedRequest(val ids: List<String>)
 
 @Serializable
 data class SyncCursor(val tag: String, val after: Long = 0)
@@ -79,6 +90,9 @@ data class WireItem(
     val body: String,
     val checkpoint: Boolean = false,
 )
+
+@Serializable
+data class StagedResponse(val id: String)
 
 @Serializable
 data class StoredResponse(val tag: String, val seqs: List<Long>, val head: Long)

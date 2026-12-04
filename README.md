@@ -94,6 +94,26 @@ are standard base64.
   old-version tag, for clients that haven't updated.
 - The answer comes **after the commit is on disk**. Until then, treat the item as
   unsent and retry; retries are safe.
+- An item may give `"id": "<32-byte hex>"` instead of `body`, naming a body staged
+  beforehand (below); exactly one of the two. The 4 MB limit counts inline bodies only,
+  so a batch of staged parts can be as large as the stream allows. If any named body
+  isn't staged (never, or expired), nothing is stored: `not-staged` (HTTP 409).
+
+### stage, have_staged (multi-part uploads)
+
+```json
+stage        { "body": "<base64>" }      → { "id": "<hex>" }            WebSocket type: "staged"
+have_staged  { "ids": ["<hex>", ...] }   → { "present": ["<hex>"] }     WebSocket type: "have_staged"
+```
+
+For a batch too large for one request (a large checkpoint): stage each body, then
+`publish` the batch with `id`s, which commits it all or nothing, as any publish. Staging
+takes no signature: a staged body is invisible until a signed publish names it, and
+staging counts against the per-IP limits like publishing. Bodies are at most 1 MB (each
+lane's item limit still applies at publish). A publish removes the bodies it commits;
+unclaimed ones expire after a day, and staging one again restarts its day.
+`have_staged` says which are still there, so an interrupted upload resumes with the
+rest.
 
 ### sync
 

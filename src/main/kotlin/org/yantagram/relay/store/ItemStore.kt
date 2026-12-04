@@ -52,8 +52,67 @@ class ItemStore(private val db: Database, private val clock: () -> Long = System
      * retried publish never duplicates. New items get consecutive seqs in order. With
      * [legacyTag], new items are also queued for the strfry bridge in the same transaction.
      */
-    suspend fun publish(tag: ByteArray, lane: Lane, items: List<NewItem>, legacyTag: ByteArray? = null): PublishOutcome =
-        db.write { c -> publishIn(c, tag, lane, items, legacyTag, clock()) }
+    suspend fun publish(
+        tag: ByteArray,
+        lane: Lane,
+        items: List<NewItem>,
+        legacyTag: ByteArray? = null,
+        /** Staged ids this publish commits: unstaged in the same transaction. */
+        unstage: List<ByteArray> = emptyList(),
+    ): PublishOutcome = db.write { c ->
+        publishIn(c, tag, lane, items, legacyTag, clock()).also {
+            if (unstage.isNotEmpty()) {
+                c.prepareStatement("DELETE FROM staged WHERE id = ?").use { s ->
+                    for (id in unstage) {
+                        s.setBytes(1, id)
+                        s.addBatch()
+                    }
+                    s.executeBatch()
+                }
+            }
+        }
+    }
+
+    /**
+     * Stages [body] under its id for a later publish (multi-part uploads). Staging it
+     * again only restarts its expiry. Returns the id.
+     */
+    suspend fun stage(body: ByteArray): ByteArray {
+        val id = WriteAuth.sha256(body)
+        val now = clock()
+        db.write { c ->
+            c.prepareStatement(
+                "INSERT INTO staged(id, body, staged_at) VALUES (?, ?, ?) " +
+                    "ON CONFLICT(id) DO UPDATE SET staged_at = excluded.staged_at",
+            ).use { s ->
+                s.setBytes(1, id)
+                s.setBytes(2, body)
+                s.setLong(3, now)
+                s.executeUpdate()
+            }
+        }
+        return id
+    }
+
+    /** Staged bodies by id (hex), for those of [ids] still staged. */
+    suspend fun stagedBodies(ids: List<ByteArray>): Map<String, ByteArray> = db.read { c ->
+        ids.chunked(CHUNK).flatMap { chunk ->
+            c.prepareStatement("SELECT id, body FROM staged WHERE id IN (${placeholders(chunk.size)})").use { s ->
+                chunk.forEachIndexed { i, id -> s.setBytes(i + 1, id) }
+                s.executeQuery().use { rs -> buildList { while (rs.next()) add(HEX.formatHex(rs.getBytes(1)) to rs.getBytes(2)) } }
+            }
+        }.toMap()
+    }
+
+    /** Which of [ids] are staged. */
+    suspend fun haveStaged(ids: List<ByteArray>): List<ByteArray> = db.read { c ->
+        ids.chunked(CHUNK).flatMap { chunk ->
+            c.prepareStatement("SELECT id FROM staged WHERE id IN (${placeholders(chunk.size)})").use { s ->
+                chunk.forEachIndexed { i, id -> s.setBytes(i + 1, id) }
+                s.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.getBytes(1)) } }
+            }
+        }
+    }
 
     private fun publishIn(
         c: Connection,
@@ -297,6 +356,10 @@ class ItemStore(private val db: Database, private val clock: () -> Long = System
                 s.setLong(1, now - FORWARDED_TTL_MILLIS)
                 s.executeUpdate()
             }
+            c.prepareStatement("DELETE FROM staged WHERE staged_at < ?").use { s ->
+                s.setLong(1, now - STAGED_TTL_MILLIS)
+                s.executeUpdate()
+            }
         }
         return total
     }
@@ -374,5 +437,7 @@ class ItemStore(private val db: Database, private val clock: () -> Long = System
         private const val CHUNK = 500
         /** Longer than strfry keeps anything, so an import can't outlive its forwarded record. */
         private const val FORWARDED_TTL_MILLIS = 8L * 24 * 3600 * 1000
+        /** How long a staged body waits for its publish; staging it again restarts this. */
+        const val STAGED_TTL_MILLIS = 24L * 3600 * 1000
     }
 }
