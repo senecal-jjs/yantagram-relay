@@ -22,6 +22,7 @@ import kotlinx.serialization.json.long
 import org.yantagram.relay.protocol.Lane
 import org.yantagram.relay.protocol.Limits
 import org.yantagram.relay.protocol.PublishRequest
+import org.yantagram.relay.protocol.StageRequest
 import org.yantagram.relay.protocol.WireJson
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -121,5 +122,29 @@ class TransportTest {
             assertEquals("have", next().type) // nothing live came first
         }
         assertEquals(0, relay.service.bus.subscribedTags)
+    }
+
+    @Test
+    fun `staged publish over HTTP and WebSocket`() = relayTest {
+        val key = StreamKey()
+        val staged = post("/v2/stage", WireJson.encodeToString(StageRequest.serializer(), stage("part 1")))
+        assertEquals(HttpStatusCode.OK, staged.status)
+        val id = WireJson.parseToJsonElement(staged.bodyAsText()).jsonObject["id"]!!.jsonPrimitive.content
+
+        val ws = createClient { install(WebSockets) }
+        ws.webSocket("/v2/ws") {
+            send(Frame.Text("""{"type":"stage","req_id":1,"body":"${stage("part 2").body}"}"""))
+            val second = next()
+            assertEquals("staged", second.type)
+            send(Frame.Text("""{"type":"have_staged","req_id":2,"ids":["$id"]}"""))
+            assertEquals(listOf(id), next()["present"]!!.jsonArray.map { it.jsonPrimitive.content })
+        }
+
+        val missing = post("/v2/publish", publishJson(key.publish(Lane.CONTROL, listOf(staged("part 3")))))
+        assertEquals(HttpStatusCode.Conflict, missing.status)
+        assertEquals("""{"reason":"not-staged"}""", missing.bodyAsText())
+
+        val stored = post("/v2/publish", publishJson(key.publish(Lane.CONTROL, listOf(staged("part 1"), staged("part 2")))))
+        assertEquals("""{"tag":"${key.tag}","seqs":[1,2],"head":2}""", stored.bodyAsText())
     }
 }

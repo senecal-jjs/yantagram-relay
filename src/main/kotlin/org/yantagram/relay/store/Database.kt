@@ -91,18 +91,41 @@ class Database(path: String, readers: Int = 4) : AutoCloseable {
 }
 
 internal object Schema {
-    private const val VERSION = 1
+    private const val VERSION = 2
 
     fun migrate(connection: Connection) {
         val current = connection.createStatement().use { s ->
             s.executeQuery("PRAGMA user_version").use { if (it.next()) it.getInt(1) else 0 }
         }
         if (current >= VERSION) return
-        connection.createStatement().use { s ->
-            for (sql in V1) s.execute(sql)
-            s.execute("PRAGMA user_version = $VERSION")
+        val steps = listOf(V1, V2)
+        connection.autoCommit = false
+        try {
+            connection.createStatement().use { s ->
+                for (version in current + 1..VERSION) {
+                    for (sql in steps[version - 1]) s.execute(sql)
+                }
+                s.execute("PRAGMA user_version = $VERSION")
+            }
+            connection.commit()
+        } catch (e: Throwable) {
+            runCatching { connection.rollback() }
+            throw e
+        } finally {
+            connection.autoCommit = true
         }
     }
+
+    // Bodies uploaded ahead of the publish that commits them (multi-part uploads), by
+    // id. A publish moves them into its stream; unclaimed ones expire (ItemStore.sweep).
+    private val V2 = listOf(
+        """CREATE TABLE staged (
+            id BLOB PRIMARY KEY,
+            body BLOB NOT NULL,
+            staged_at INTEGER NOT NULL
+        ) WITHOUT ROWID""",
+        "CREATE INDEX staged_age ON staged(staged_at)",
+    )
 
     private val V1 = listOf(
         // One row per stream (tag). `head` is the last sequence number handed out and is

@@ -32,9 +32,11 @@ import org.yantagram.relay.protocol.DeleteRequest
 import org.yantagram.relay.protocol.ErrorResponse
 import org.yantagram.relay.protocol.FetchRequest
 import org.yantagram.relay.protocol.HaveRequest
+import org.yantagram.relay.protocol.HaveStagedRequest
 import org.yantagram.relay.protocol.PublishRequest
 import org.yantagram.relay.protocol.RelayService
 import org.yantagram.relay.protocol.RetireRequest
+import org.yantagram.relay.protocol.StageRequest
 import org.yantagram.relay.protocol.SyncRequest
 import org.yantagram.relay.protocol.WireJson
 import org.yantagram.relay.push.REGISTER_RATE_LIMIT
@@ -112,6 +114,14 @@ private fun Route.relayRoutes(service: RelayService, metrics: Metrics) {
             metrics.request("publish", "http")
             call.respond(rejecting("publish", metrics) { service.publish(call.receive<PublishRequest>(), call.clientIp()) })
         }
+        post("/stage") {
+            metrics.request("stage", "http")
+            call.respond(rejecting("stage", metrics) { service.stage(call.receive<StageRequest>(), call.clientIp()) })
+        }
+        post("/have_staged") {
+            metrics.request("have_staged", "http")
+            call.respond(rejecting("have_staged", metrics) { service.haveStaged(call.receive<HaveStagedRequest>()) })
+        }
         post("/sync") {
             metrics.request("sync", "http")
             call.respond(rejecting("sync", metrics) { service.sync(call.receive<SyncRequest>()) })
@@ -152,7 +162,7 @@ private inline fun <T> rejecting(op: String, metrics: Metrics, block: () -> T): 
 private fun statusFor(reason: String) = when (reason) {
     "rate-limited", "daily-limit" -> HttpStatusCode.TooManyRequests
     "too-large" -> HttpStatusCode.PayloadTooLarge
-    "stream-full" -> HttpStatusCode.Conflict
+    "stream-full", "not-staged" -> HttpStatusCode.Conflict
     else -> HttpStatusCode.BadRequest
 }
 

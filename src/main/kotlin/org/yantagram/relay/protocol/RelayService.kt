@@ -36,8 +36,17 @@ class RelayService(
         // clients too, under the file message's v1 tag.
         val legacyTag = request.legacyTag?.let(Codec::tag)
 
+        // Bodies given by id were staged ahead (multi-part uploads): the batch can then be
+        // far larger than one request, up to the stream's own limits.
+        val stagedIds = request.items.mapNotNull { item ->
+            if ((item.body == null) == (item.id == null)) throw Rejected("bad-body")
+            item.id?.let { Codec.hexOf(it, 32, "bad-id") }
+        }
+        val staged = if (stagedIds.isEmpty()) emptyMap() else store.stagedBodies(stagedIds)
+
         val items = request.items.map { item ->
-            val body = Codec.body(item.body)
+            val body = item.body?.let(Codec::body)
+                ?: staged[item.id] ?: throw Rejected("not-staged")
             if (body.isEmpty()) throw Rejected("bad-body")
             if (body.size > lane.maxItemBytes) throw Rejected("too-large")
             if (item.checkpoint && lane != Lane.CONTROL) throw Rejected("bad-checkpoint")
@@ -50,18 +59,39 @@ class RelayService(
                 marker = item.marker?.let { Codec.hexOf(it, MARKER_BYTES, "bad-marker") },
             )
         }
-        if (items.sumOf { it.body.size } > MAX_BATCH_BYTES) throw Rejected("too-large")
+        val inlineBytes = items.zip(request.items).sumOf { (item, wire) -> if (wire.body != null) item.body.size else 0 }
+        if (inlineBytes > MAX_BATCH_BYTES) throw Rejected("too-large")
 
         val signed = items.map { SignedItem(it.id, it.checkpoint, it.ref, it.deleteHash) }
         if (!WriteAuth.verify(pk, WriteAuth.publishMessage(lane, signed), sig)) throw Rejected("bad-sig")
 
-        limits.charge(ip, items.size, items.sumOf { it.body.size.toLong() })
+        // Staged bodies were charged when they were staged.
+        limits.charge(ip, items.size, inlineBytes.toLong())
 
         val tag = WriteAuth.tagFor(pk)
-        val outcome = store.publish(tag, lane, items, legacyTag.takeIf { bridgeEnabled })
+        val outcome = store.publish(tag, lane, items, legacyTag.takeIf { bridgeEnabled }, stagedIds)
         val tagHex = Codec.hex(tag)
         afterCommit(tagHex, lane, outcome)
         return StoredResponse(tagHex, outcome.seqs, outcome.head)
+    }
+
+    /**
+     * Stages one body for a later publish that names it by id, so a batch too large for
+     * one request is still committed all or nothing. Unclaimed bodies expire in a day.
+     */
+    suspend fun stage(request: StageRequest, ip: String): StagedResponse {
+        val body = Codec.body(request.body)
+        if (body.isEmpty()) throw Rejected("bad-body")
+        if (body.size > MAX_STAGED_BYTES) throw Rejected("too-large")
+        limits.charge(ip, 1, body.size.toLong())
+        return StagedResponse(Codec.hex(store.stage(body)))
+    }
+
+    /** Which of these ids are staged: what a resumed upload can skip. */
+    suspend fun haveStaged(request: HaveStagedRequest): HaveResponse {
+        if (request.ids.size > MAX_REFS) throw Rejected("too-many-ids")
+        val ids = request.ids.map { Codec.hexOf(it, 32, "bad-id") }
+        return HaveResponse(store.haveStaged(ids).map(Codec::hex))
     }
 
     /** Notifies live connections and push for newly stored items. */
@@ -143,6 +173,8 @@ class RelayService(
     companion object {
         const val MAX_BATCH_ITEMS = 256
         const val MAX_BATCH_BYTES = 4L * 1024 * 1024
+        /** The largest item any lane takes. */
+        val MAX_STAGED_BYTES = Lane.entries.maxOf { it.maxItemBytes }
         const val MAX_SYNC_STREAMS = 5_000
         const val MAX_REFS = 512
         const val REF_BYTES = 16
