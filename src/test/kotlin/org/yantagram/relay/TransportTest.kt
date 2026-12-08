@@ -125,6 +125,41 @@ class TransportTest {
     }
 
     @Test
+    fun `a live stream synced again from an earlier cursor redelivers, and stays live`() = relayTest { relay ->
+        // A client that failed to handle an item rewinds to its cursor
+        // (yantagram services/relay-v2-offsets): the relay sends from there.
+        val key = StreamKey()
+        relay.service.publish(key.publish(Lane.CONTROL, listOf(item("a"), item("b"), item("c"))), "1.1.1.1")
+        val ws = createClient { install(WebSockets) }
+        val seqs = { page: JsonObject -> page["items"]!!.jsonArray.map { it.jsonObject["seq"]!!.jsonPrimitive.long } }
+
+        ws.webSocket("/v2/ws") {
+            send(Frame.Text("""{"type":"sync","req_id":1,"live":true,"cursors":[{"tag":"${key.tag}"}]}"""))
+            assertEquals(listOf(1L, 2L, 3L), seqs(next()))
+            assertEquals("caught_up", next().type)
+            assertEquals("sync_done", next().type)
+
+            send(Frame.Text("""{"type":"sync","req_id":2,"live":true,"cursors":[{"tag":"${key.tag}","after":1}]}"""))
+            val again = next()
+            assertEquals(2, again["req_id"]!!.jsonPrimitive.long)
+            assertEquals(listOf(2L, 3L), seqs(again))
+            assertEquals("caught_up", next().type)
+            assertEquals("sync_done", next().type)
+
+            // Still live, once: the next item comes one time, not twice.
+            relay.service.publish(key.publish(Lane.CONTROL, listOf(item("d"))), "1.1.1.1")
+            assertEquals(listOf(4L), seqs(next()))
+            send(Frame.Text("""{"type":"have","req_id":3,"tag":"${key.tag}","ids":[]}"""))
+            assertEquals("have", next().type)
+
+            // One subscription: one unsubscribe ends it.
+            send(Frame.Text("""{"type":"unsubscribe","req_id":4,"tags":["${key.tag}"]}"""))
+            assertEquals("unsubscribed", next().type)
+            assertEquals(0, relay.service.bus.subscribedTags)
+        }
+    }
+
+    @Test
     fun `staged publish over HTTP and WebSocket`() = relayTest {
         val key = StreamKey()
         val staged = post("/v2/stage", WireJson.encodeToString(StageRequest.serializer(), stage("part 1")))
